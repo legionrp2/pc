@@ -11,13 +11,11 @@ jobs:
     steps:
       - name: Configure Core RDP Settings
         run: |
-          echo "JOB_START=$((Get-Date).ToString('o'))" >> $env:GITHUB_ENV
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
           netsh advfirewall firewall delete rule name="RDP-Tailscale"
           netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale-UDP" dir=in action=allow protocol=UDP localport=3389
           Restart-Service -Name TermService -Force
 
       - name: Create RDP User with Secure Password
@@ -41,7 +39,9 @@ jobs:
           echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
           Write-Host "Usuario RDP creado"
 
-      # Crear el perfil de Windows ANTES de restaurar archivos
+      # IMPORTANTE: crear el perfil de Windows ANTES de restaurar archivos.
+      # Si la carpeta C:\Users\RDP existe sin perfil, Windows crea otra (RDP.NOMBREPC)
+      # en el primer login y tus archivos restaurados no aparecen.
       - name: Crear perfil del usuario RDP
         run: |
           Add-Type -TypeDefinition @"
@@ -61,38 +61,9 @@ jobs:
             Write-Error "No se creó el perfil C:\Users\RDP"
             exit 1
           }
+          Get-ChildItem "C:\Users" | Select-Object Name
 
-      # Optimizaciones para que la PC virtual se sienta más rápida
-      - name: Optimizar rendimiento
-        run: |
-          # Plan de energía de alto rendimiento
-          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
-
-          # Antivirus en tiempo real apagado (máquina temporal). Si no se deja, no pasa nada.
-          try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { Write-Host "No se pudo desactivar Defender: $_" }
-
-          # RDP: TCP+UDP, sin fondo de pantalla, color de 16 bits (menos datos = menos lag)
-          $ts = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
-          New-Item -Path $ts -Force | Out-Null
-          Set-ItemProperty -Path $ts -Name "SelectTransport" -Value 0 -Type DWord
-          Set-ItemProperty -Path $ts -Name "fNoRemoteDesktopWallpaper" -Value 1 -Type DWord
-          Set-ItemProperty -Path $ts -Name "ColorDepth" -Value 3 -Type DWord
-          Set-ItemProperty -Path $ts -Name "fEnableVirtualizedGraphics" -Value 0 -Type DWord
-
-          # Efectos visuales en "mejor rendimiento" para el usuario RDP
-          reg load HKU\RDPHIVE "C:\Users\RDP\NTUSER.DAT" | Out-Null
-          if ($LASTEXITCODE -eq 0) {
-            reg add "HKU\RDPHIVE\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" /v VisualFXSetting /t REG_DWORD /d 2 /f | Out-Null
-            reg add "HKU\RDPHIVE\Control Panel\Desktop" /v UserPreferencesMask /t REG_BINARY /d 9012038010000000 /f | Out-Null
-            reg add "HKU\RDPHIVE\Control Panel\Desktop" /v MenuShowDelay /t REG_SZ /d 0 /f | Out-Null
-            reg add "HKU\RDPHIVE\Control Panel\Desktop\WindowMetrics" /v MinAnimate /t REG_SZ /d 0 /f | Out-Null
-            [gc]::Collect()
-            Start-Sleep -Seconds 2
-            reg unload HKU\RDPHIVE | Out-Null
-          }
-          Restart-Service -Name TermService -Force
-
-      - name: Instalar rclone + VS Code + GitHub Desktop
+      - name: Instalar rclone + VS Code
         run: |
           $rcloneDir = "C:\rclone"
           New-Item -ItemType Directory -Path $rcloneDir -Force | Out-Null
@@ -103,58 +74,8 @@ jobs:
           Copy-Item "$($extracted.FullName)\rclone.exe" -Destination "$rcloneDir\rclone.exe" -Force
           & "C:\rclone\rclone.exe" version
 
-          # winget NO existe en los runners de GitHub, usamos chocolatey
-          choco install vscode github-desktop -y --no-progress
-
-      # Lista única de carpetas: la usan la restauración, los backups y el backup final
-      - name: Crear script de backup y restauración
-        run: |
-          $script = @'
-          $rc     = "C:\rclone\rclone.exe"
-          $p      = "C:\Users\RDP"
-          $remote = "gdrive:Backup_GitHub_PC"
-          $cfg    = @("--config", "C:\rclone.conf")
-          $excl   = @(
-            "--exclude", "lock", "--exclude", "parent.lock", "--exclude", "*.lock",
-            "--exclude", "Cache/**", "--exclude", "cache2/**", "--exclude", "Code Cache/**",
-            "--exclude", "GPUCache/**", "--exclude", "CachedData/**", "--exclude", "Crashpad/**",
-            "--exclude", "node_modules/**", "--exclude", "Temp/**", "--exclude", "*.tmp"
-          )
-          $map = [ordered]@{
-            "Desktop"               = "$p\Desktop"
-            "Documents"             = "$p\Documents"
-            "Downloads"             = "$p\Downloads"
-            "Pictures"              = "$p\Pictures"
-            "Videos"                = "$p\Videos"
-            "Music"                 = "$p\Music"
-            "Firefox_Roaming"       = "$p\AppData\Roaming\Mozilla\Firefox"
-            "VSCode_User"           = "$p\AppData\Roaming\Code\User"
-            "VSCode_Extensions"     = "$p\.vscode"
-            "GitHubDesktop_Roaming" = "$p\AppData\Roaming\GitHub Desktop"
-          }
-
-          function Restore-All {
-            foreach ($k in $map.Keys) {
-              New-Item -ItemType Directory -Path $map[$k] -Force | Out-Null
-              Write-Host "--- Restaurando $k"
-              & $rc copy "$remote/$k" $map[$k] @cfg @excl --max-size 1G --create-empty-src-dirs --transfers 8
-              if ($LASTEXITCODE -ne 0) { Write-Warning "$k : código $LASTEXITCODE (si es la primera vez y la carpeta no existe en Drive, es normal)" }
-            }
-          }
-
-          function Backup-All {
-            foreach ($k in $map.Keys) {
-              if (-not (Test-Path $map[$k])) { continue }
-              try {
-                & $rc copy $map[$k] "$remote/$k" @cfg @excl --max-size 1G --transfers 2 --checkers 4
-              } catch {
-                Write-Host "Error en backup de $k : $_"
-              }
-            }
-            Write-Host "$(Get-Date) - Backup realizado"
-          }
-          '@
-          Set-Content -Path "C:\bk.ps1" -Value $script -Encoding UTF8
+          # winget NO existe en los runners de GitHub (Windows Server), usamos chocolatey
+          choco install vscode -y --no-progress
 
       - name: Restaurar archivos desde Google Drive
         env:
@@ -168,36 +89,48 @@ jobs:
           # Guardar config SIN BOM
           [System.IO.File]::WriteAllText("C:\rclone.conf", $env:RCLONE_CONFIG_DATA, (New-Object System.Text.UTF8Encoding($false)))
 
-          . C:\bk.ps1
+          $rc = "C:\rclone\rclone.exe"
 
           Write-Host "=== Remotos en la config ==="
-          & $rc listremotes @cfg
+          & $rc listremotes --config "C:\rclone.conf"
 
           Write-Host "=== Contenido de Backup_GitHub_PC en Drive ==="
-          & $rc lsd $remote @cfg
+          & $rc lsd "gdrive:Backup_GitHub_PC" --config "C:\rclone.conf"
           if ($LASTEXITCODE -ne 0) {
-            Write-Error "rclone no pudo conectar con Drive (revisa nombre del remoto 'gdrive', la API de Drive y el token)"
+            Write-Error "rclone no pudo conectar con Drive (revisa nombre del remoto 'gdrive' y el token)"
             exit 1
           }
 
-          Restore-All
+          $p = "C:\Users\RDP"
+
+          function Restore($remote, $dest) {
+            New-Item -ItemType Directory -Path $dest -Force | Out-Null
+            Write-Host "--- Restaurando $remote -> $dest"
+            & $rc copy "gdrive:Backup_GitHub_PC/$remote" $dest --config "C:\rclone.conf" --create-empty-src-dirs --transfers 8 -v
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Falló $remote (código $LASTEXITCODE)" }
+          }
+
+          Restore "Firefox_Roaming" "$p\AppData\Roaming\Mozilla\Firefox"
+          Restore "VSCode_User"     "$p\AppData\Roaming\Code\User"
+          Restore "Desktop"         "$p\Desktop"
+          Restore "Documents"       "$p\Documents"
 
           icacls "$p" /grant "RDP:(OI)(CI)F" /T /Q
 
           Write-Host "=== Desktop restaurado ==="
           Get-ChildItem "$p\Desktop" -Force | Select-Object Name, Length
 
-          # Si no vinieron extensiones de VS Code, instalarlas desde la lista
+          # Extensiones de VS Code
           $code = "C:\Program Files\Microsoft VS Code\bin\code.cmd"
           $extFile = "$p\Desktop\vscode_extensions.txt"
-          $extDir = "$p\.vscode\extensions"
-          $hayExt = (Test-Path $extDir) -and ((Get-ChildItem $extDir -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0)
-          if (-not $hayExt -and (Test-Path $extFile) -and (Test-Path $code)) {
-            Write-Host "Instalando extensiones de VS Code desde la lista..."
-            New-Item -ItemType Directory -Path $extDir -Force | Out-Null
+          if ((Test-Path $extFile) -and (Test-Path $code)) {
+            Write-Host "Instalando extensiones de VS Code..."
+            New-Item -ItemType Directory -Path "$p\.vscode\extensions" -Force | Out-Null
             Get-Content $extFile | ForEach-Object {
               $ext = $_.Trim()
-              if ($ext) { & $code --extensions-dir $extDir --install-extension $ext --force }
+              if ($ext) {
+                & $code --extensions-dir "$p\.vscode\extensions" --install-extension $ext --force
+              }
             }
             icacls "$p\.vscode" /grant "RDP:(OI)(CI)F" /T /Q
           }
@@ -235,43 +168,35 @@ jobs:
           }
           Write-Host "Conexión RDP lista"
 
-      # Backups cada 30 min (minutos 30, 60 ... 330 = 5:30 h). Termina en el minuto 340.
+      # El backup corre aquí mismo (más fiable que un proceso en segundo plano)
+      # Usa COPY, no SYNC: así nunca borra nada de tu Drive si una carpeta local está vacía.
       - name: Maintain Connection + Backup cada 30 min
         run: |
-          # Prioridad baja para que el backup no te cause lag mientras trabajas
-          (Get-Process -Id $PID).PriorityClass = 'BelowNormal'
-
-          . C:\bk.ps1
-
           Write-Host "`n========================================"
           Write-Host "=== DATOS DE ACCESO RDP ==="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "$env:RDP_CREDS"
           Write-Host "========================================`n"
 
-          $inicioJob = [datetime]::Parse($env:JOB_START)
-          $proximoBackup = 30
-          while ($true) {
-              $min = ((Get-Date) - $inicioJob).TotalMinutes
-              if ($min -ge 340) { break }
-              if ($min -ge $proximoBackup) {
-                  Write-Host "[$(Get-Date)] Backup programado (minuto $([int]$min) del job)"
-                  Backup-All
-                  $proximoBackup += 30
-              }
-              Write-Host "[$(Get-Date)] RDP Active - minuto $([int]$min)"
-              Start-Sleep -Seconds 60
+          function Backup-All {
+            $p  = "C:\Users\RDP"
+            $rc = "C:\rclone\rclone.exe"
+            $c  = "--config", "C:\rclone.conf"
+            try {
+              & $rc copy "$p\Desktop"   "gdrive:Backup_GitHub_PC/Desktop"      @c --max-size 100M --transfers 4
+              & $rc copy "$p\Documents" "gdrive:Backup_GitHub_PC/Documents"    @c --max-size 100M --transfers 4
+              & $rc copy "$p\AppData\Roaming\Code\User" "gdrive:Backup_GitHub_PC/VSCode_User" @c --transfers 4
+              & $rc copy "$p\AppData\Roaming\Mozilla\Firefox" "gdrive:Backup_GitHub_PC/Firefox_Roaming" @c --transfers 4 --exclude "lock" --exclude "parent.lock" --exclude "*.lock"
+              Write-Host "$(Get-Date) - Backup realizado"
+            } catch {
+              Write-Host "$(Get-Date) - Error en backup: $_"
+            }
           }
-          Write-Host "Minuto 340: tiempo casi agotado, pasando al backup final..."
 
-      # Se ejecuta SIEMPRE: al terminar el tiempo, si falla algo o si cancelas el workflow a mano
-      - name: Backup final
-        if: always()
-        run: |
-          if (Test-Path "C:\bk.ps1") {
-            . C:\bk.ps1
-            Backup-All
-            Write-Host "Backup final terminado"
-          } else {
-            Write-Host "No hay script de backup (el job falló antes de crearlo)"
+          $i = 0
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active"
+              Start-Sleep -Seconds 300
+              $i++
+              if ($i % 6 -eq 0) { Backup-All }
           }
